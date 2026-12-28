@@ -1,0 +1,12 @@
+{
+  "fw_version": "2.4",
+  "fw_version_code": 204,
+  "fw_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/firmware/tesla-display-v2.4.bin",
+  "fw_sha256": "fc66da98e82ce13d255b59cae8d92f1aaea47b91a435b30c7b28403760e149d1",
+  "fw_size": 2137616,
+  "camdb_date": 20261209,
+  "camdb_count": 30259,
+  "camdb_size": 503380,
+  "camdb_crc": "0xEB8E491F",
+  "camdb_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db.bin"
+}
