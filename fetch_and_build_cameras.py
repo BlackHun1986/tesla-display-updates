@@ -492,7 +492,7 @@ def enrich_records_v3(records, grid, adj):
         travel_brg = None
         dir_conf = CAM_DIR_NONE
 
-        if rec["dir_flag"] == 3:
+        if rec["dir_flag"] == 3 or hw == "service":
             stats["dir3_unknown"] += 1
         else:
             # 1) Unambiguous OSM oneway carriageway (94.5% verified)
@@ -584,6 +584,341 @@ def enrich_records_v3(records, grid, adj):
     print(f"[v3] poly stats: {dict(poly_kept)} | used={used_poly_bytes}/{poly_budget} B")
     return stats, poly_kept
 
+
+
+PARTITION_SIZE_BYTES = 0x180000  # 1.5 MB full camdb partition
+MAX_V4_BYTES         = 1_530_000 # Keep >42 KB headroom in 1.5 MB partition
+
+CORRIDOR_META_BRIDGE    = 0x10
+CORRIDOR_META_TUNNEL    = 0x20
+CORRIDOR_META_ONEWAY    = 0x40
+CORRIDOR_META_TRUNCATED = 0x80
+
+SKIP_SERVICE_SUBTYPES = {"parking_aisle", "driveway", "alley", "emergency_access", "drive-through"}
+
+def load_osm_road_graph_v4(pbf_path):
+    """Parse OSM roads including bridge/tunnel/layer/ref and eligible service ways."""
+    import osmium
+    t0 = time.time()
+    grid = collections.defaultdict(list)
+    adj = collections.defaultdict(list)
+
+    class RoadHandlerV4(osmium.SimpleHandler):
+        def __init__(self):
+            super().__init__()
+            self.way_count = 0
+            self.seg_count = 0
+
+        def way(self, w):
+            hw = w.tags.get("highway")
+            if not hw:
+                return
+            if hw in SKIP_HW:
+                if hw == "service":
+                    svc = w.tags.get("service", "")
+                    if svc in SKIP_SERVICE_SUBTYPES:
+                        return
+                else:
+                    return
+            pts = []
+            for nd in w.nodes:
+                if nd.location.valid():
+                    pts.append((nd.location.lat, nd.location.lon, nd.ref))
+            if len(pts) < 2:
+                return
+            self.way_count += 1
+            oneway = w.tags.get("oneway", "")
+            junc = w.tags.get("junction", "")
+            ow = 0
+            if oneway in ("yes", "true", "1") or hw in ("motorway", "motorway_link") or junc == "roundabout":
+                ow = 1
+            elif oneway == "-1":
+                ow = -1
+            is_bridge = w.tags.get("bridge", "") not in ("", "no")
+            is_tunnel = w.tags.get("tunnel", "") not in ("", "no")
+            layer_str = w.tags.get("layer", "").strip()
+            layer = 0
+            if layer_str:
+                try:
+                    layer = int(round(float(layer_str)))
+                except ValueError:
+                    layer = 0
+            elif is_bridge:
+                layer = 1
+            elif is_tunnel:
+                layer = -1
+            layer = max(-7, min(7, layer))
+            nname = norm_name(w.tags.get("name", ""))
+            ref = w.tags.get("ref", "").strip()
+            wid = w.id
+            for i in range(len(pts) - 1):
+                a = pts[i]; b = pts[i + 1]
+                if a[0] == b[0] and a[1] == b[1]:
+                    continue
+                d, brg = flat_dist_brg(a[0], a[1], b[0], b[1])
+                if d < 0.5:
+                    continue
+                seg = (a[0], a[1], b[0], b[1], a[2], b[2], d, brg, nname, hw, ow, wid, is_bridge, is_tunnel, layer, ref)
+                mlat = (a[0] + b[0]) * 0.5
+                mlon = (a[1] + b[1]) * 0.5
+                grid[(int(mlat / OSM_CELL), int(mlon / OSM_CELL))].append(seg)
+                eow_fwd = 1 if ow == 1 else (-1 if ow == -1 else 0)
+                eow_rev = -1 if ow == 1 else (1 if ow == -1 else 0)
+                adj[a[2]].append((b[2], b[0], b[1], d, brg, nname, hw, eow_fwd, layer, ref))
+                rev_brg = (brg + 180.0) % 360.0
+                adj[b[2]].append((a[2], a[0], a[1], d, rev_brg, nname, hw, eow_rev, layer, ref))
+                self.seg_count += 1
+
+    h = RoadHandlerV4()
+    h.apply_file(pbf_path, locations=True)
+    print(f"[osm-v4] parsed {pbf_path} in {time.time()-t0:.1f}s: {h.way_count} ways, {h.seg_count} segs, {len(adj)} nodes")
+    return grid, adj
+
+
+def walk_road_v4(adj, start_lat, start_lon, first_nid, first_lat, first_lon,
+                 walk_brg, road_name, road_ref, road_hw, road_layer, target_m, walk_against_traffic=True):
+    """Walk along OSM road graph up to target_m meters; returns (pts, truncated)."""
+    pts = [(start_lat, start_lon)]
+    d0, b0 = flat_dist_brg(start_lat, start_lon, first_lat, first_lon)
+    if d0 >= target_m:
+        frac = target_m / d0
+        pts.append((start_lat + frac * (first_lat - start_lat), start_lon + frac * (first_lon - start_lon)))
+        return pts, True
+    if d0 > 0.5:
+        pts.append((first_lat, first_lon))
+        cur_brg = b0
+    else:
+        cur_brg = walk_brg
+    traveled = d0
+    cur_nid = first_nid
+    cur_lat, cur_lon = first_lat, first_lon
+    cur_layer = road_layer
+    visited = {first_nid}
+
+    for _ in range(90):
+        if traveled >= target_m:
+            return pts, True
+        edges = adj.get(cur_nid)
+        if not edges:
+            break
+        best = None
+        best_score = 1e9
+        for (nnid, nlat, nlon, elen, ebrg, ename, ehw, eow, elayer, eref) in edges:
+            if nnid in visited:
+                continue
+            if walk_against_traffic and eow == 1:
+                continue
+            if not walk_against_traffic and eow == -1:
+                continue
+            if abs(elayer - cur_layer) > 1:
+                continue
+            turn = adiff(ebrg, cur_brg)
+            same_name = bool(road_name and ename == road_name)
+            same_ref = bool(road_ref and eref == road_ref)
+            max_turn = 55.0 if (same_name or same_ref) else 40.0
+            if turn > max_turn:
+                continue
+            score = turn
+            if same_name:
+                score -= 25.0
+            if same_ref:
+                score -= 15.0
+            if ehw == road_hw:
+                score -= 8.0
+            if elayer == cur_layer:
+                score -= 5.0
+            if score < best_score:
+                best_score = score
+                best = (nnid, nlat, nlon, elen, ebrg, elayer)
+        if best is None:
+            break
+        nnid, nlat, nlon, elen, ebrg, elayer = best
+        if traveled + elen >= target_m:
+            rem = target_m - traveled
+            frac = rem / max(elen, 1e-6)
+            pts.append((cur_lat + frac * (nlat - cur_lat), cur_lon + frac * (nlon - cur_lon)))
+            return pts, True
+        pts.append((nlat, nlon))
+        visited.add(nnid)
+        traveled += elen
+        cur_nid, cur_lat, cur_lon, cur_brg, cur_layer = nnid, nlat, nlon, ebrg, elayer
+    return pts, (traveled >= target_m - 5.0)
+
+
+def encode_poly_v4(cam_lat, cam_lon, latlon_pts, meta_byte, max_pts=14, eps=5.0):
+    """Encode v4 corridor: 1B meta + nPts * (int16 dxM, int16 dyM) cumulative deltas at 1m resolution."""
+    if len(latlon_pts) < 2:
+        return b"", 0
+    cos_lat = math.cos(math.radians(cam_lat))
+    xy = [((lo - cam_lon) * 111320.0 * cos_lat, (la - cam_lat) * 111320.0) for (la, lo) in latlon_pts]
+
+    cur_eps = eps
+    simp = dp_simplify_xy(xy, cur_eps)
+    while len(simp) > max_pts and cur_eps < 25.0:
+        cur_eps *= 1.3
+        simp = dp_simplify_xy(xy, cur_eps)
+    if len(simp) > max_pts:
+        idxs = [int(round(i * (len(simp) - 1) / (max_pts - 1))) for i in range(max_pts)]
+        simp = [simp[i] for i in idxs]
+
+    if len(simp) < 2:
+        return b"", 0
+    if len(simp) > 15:
+        simp = simp[:15]
+
+    out = bytearray([meta_byte & 0xFF])
+    cx, cy = 0, 0
+    for (x, y) in simp:
+        tx = int(round(x))
+        ty = int(round(y))
+        ddx = max(-32767, min(32767, tx - cx))
+        ddy = max(-32767, min(32767, ty - cy))
+        out += struct.pack("<hh", ddx, ddy)
+        cx += ddx
+        cy += ddy
+    return bytes(out), len(simp)
+
+
+def enrich_records_v4(records, grid, adj):
+    """Compute v4 travelBearing, dirConf, and 1m-resolution approach corridors with layer/bridge/tunnel."""
+    t0 = time.time()
+    stats = collections.Counter()
+    candidates_poly = []
+
+    for idx, rec in enumerate(records):
+        rec["v4_travel_brg_u8"] = 0
+        rec["v4_dir_conf"] = CAM_DIR_NONE
+        rec["v4_poly_bytes"] = b""
+        rec["v4_poly_pts"] = 0
+        rec["v4_poly_bidir"] = False
+
+        lat, lon = rec["lat"], rec["lon"]
+        ci, cj = int(lat / OSM_CELL), int(lon / OSM_CELL)
+        cands = []
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                for s in grid.get((ci + di, cj + dj), ()):
+                    g = seg_geo(lat, lon, s)
+                    if g is not None and g[0] <= 55.0:
+                        cands.append((g, s))
+        if not cands:
+            stats["no_osm_road"] += 1
+            continue
+
+        rn = norm_name(rec["road_nm"])
+        non_svc_cands = [c for c in cands if c[1][9] != "service"]
+        named = [c for c in non_svc_cands if rn and c[1][8] == rn]
+        if named:
+            pool = named
+        else:
+            pool = [c for c in non_svc_cands if c[0][0] <= 25.0]
+            if not pool:
+                pool = [c for c in cands if c[0][0] <= 20.0]
+        if not pool:
+            stats["no_osm_road"] += 1
+            continue
+
+        (d, cross, t, qlat, qlon), s = min(pool, key=lambda c: c[0][0])
+        wb = s[7]
+        ow = s[10]
+        hw = s[9]
+        sname = s[8]
+        is_bridge, is_tunnel, layer, sref = s[12], s[13], s[14], s[15]
+
+        travel_brg = None
+        dir_conf = CAM_DIR_NONE
+        is_section = rec["ctype"] in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END)
+
+        if rec["dir_flag"] == 3:
+            stats["dir3_unknown"] += 1
+        else:
+            if ow != 0 and d <= 20.0:
+                ow_brg = wb if ow == 1 else (wb + 180.0) % 360.0
+                opp = any(
+                    c[1][10] != 0
+                    and adiff((c[1][7] if c[1][10] == 1 else (c[1][7] + 180.0) % 360.0), ow_brg) > 130.0
+                    and c[0][0] <= 25.0
+                    for c in cands
+                )
+                if not opp:
+                    travel_brg = ow_brg
+                    dir_conf = CAM_DIR_HIGH
+                    stats["high_oneway"] += 1
+
+            if dir_conf == CAM_DIR_NONE and not is_section:
+                weak = (rec["sido"] in WEAK_SIDO) or (rec["road_knd"] == "군도")
+                side_brg = wb if cross < 0.0 else (wb + 180.0) % 360.0
+                if not weak and 6.5 <= d <= 35.0:
+                    travel_brg = side_brg
+                    dir_conf = CAM_DIR_HIGH
+                    stats["high_offset"] += 1
+                elif not weak and 3.0 <= d < 6.5:
+                    travel_brg = side_brg
+                    dir_conf = CAM_DIR_LOW
+                    stats["low_offset"] += 1
+                else:
+                    stats["unknown_offset_or_weak"] += 1
+
+        if travel_brg is not None and dir_conf != CAM_DIR_NONE:
+            rec["v4_travel_brg_u8"] = int(round((travel_brg % 360.0) * 256.0 / 360.0)) & 0xFF
+            rec["v4_dir_conf"] = dir_conf
+
+        base_meta = ((layer + 8) & 0x0F)
+        if is_bridge: base_meta |= CORRIDOR_META_BRIDGE
+        if is_tunnel: base_meta |= CORRIDOR_META_TUNNEL
+        if ow != 0:   base_meta |= CORRIDOR_META_ONEWAY
+
+        if travel_brg is not None and dir_conf == CAM_DIR_HIGH:
+            back_brg = (travel_brg + 180.0) % 360.0
+            if adiff(back_brg, wb) < 90.0:
+                first_nid, first_lat, first_lon = s[5], s[2], s[3]
+            else:
+                first_nid, first_lat, first_lon = s[4], s[0], s[1]
+            pts, trunc = walk_road_v4(adj, qlat, qlon, first_nid, first_lat, first_lon,
+                                      back_brg, sname or rn, sref, hw, layer,
+                                      target_m=550.0, walk_against_traffic=True)
+            meta = base_meta | (CORRIDOR_META_TRUNCATED if trunc else 0)
+            pbytes, npts = encode_poly_v4(lat, lon, pts, meta, max_pts=14, eps=5.0)
+            if npts >= 2:
+                prio = (0, HW_PRIORITY.get(hw, 8), idx)
+                candidates_poly.append((prio, idx, pbytes, npts, False))
+        elif d <= 35.0:
+            pts_a, tr_a = walk_road_v4(adj, qlat, qlon, s[4], s[0], s[1],
+                                       (wb + 180.0) % 360.0, sname or rn, sref, hw, layer,
+                                       target_m=450.0, walk_against_traffic=True)
+            pts_b, tr_b = walk_road_v4(adj, qlat, qlon, s[5], s[2], s[3],
+                                       wb, sname or rn, sref, hw, layer,
+                                       target_m=450.0, walk_against_traffic=False)
+            combined = list(reversed(pts_a[1:])) + [(qlat, qlon)] + pts_b[1:]
+            meta = base_meta | (CORRIDOR_META_TRUNCATED if (tr_a or tr_b) else 0)
+            pbytes, npts = encode_poly_v4(lat, lon, combined, meta, max_pts=14, eps=5.0)
+            if npts >= 2:
+                prio = (1 if dir_conf == CAM_DIR_LOW else 2, HW_PRIORITY.get(hw, 8), idx)
+                candidates_poly.append((prio, idx, pbytes, npts, True))
+
+    num_recs = len(records)
+    num_blocks = (num_recs + 255) // 256
+    base_v4_size = 48 + (GRID_ROWS * GRID_COLS + 1) * 4 + num_recs * 16 + num_blocks * 4 + num_recs * 2
+    poly_budget = MAX_V4_BYTES - base_v4_size
+    candidates_poly.sort(key=lambda x: x[0])
+
+    used_poly_bytes = 0
+    poly_kept = collections.Counter()
+    for (prio, idx, pbytes, npts, is_bidir) in candidates_poly:
+        if used_poly_bytes + len(pbytes) > poly_budget:
+            poly_kept["dropped_budget"] += 1
+            continue
+        records[idx]["v4_poly_bytes"] = pbytes
+        records[idx]["v4_poly_pts"] = npts
+        records[idx]["v4_poly_bidir"] = is_bidir
+        used_poly_bytes += len(pbytes)
+        tier = "high" if prio[0] == 0 else ("low" if prio[0] == 1 else "bidir")
+        poly_kept[tier] += 1
+
+    print(f"[v4] enriched {num_recs} cams in {time.time()-t0:.1f}s")
+    print(f"[v4] dir stats: {dict(stats)}")
+    print(f"[v4] poly stats: {dict(poly_kept)} | used={used_poly_bytes}/{poly_budget} B")
+    return stats, poly_kept
 
 def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_date=None, osm_pbf=None):
     global DATASET_DATE
@@ -803,6 +1138,76 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
         print(f"[build-v3] blob={len(blob_v3)} B ({len(blob_v3)/1024:.1f} KB / {SLOT_SIZE_BYTES/1024:.0f} KB), "
               f"polyIdx={len(poly_index_bytes)}B, polyData={len(poly_data)}B, crc=0x{crc_v3:08X}")
 
+
+    if 'grid_osm' in locals():
+        del grid_osm, adj_osm
+        import gc; gc.collect()
+
+    # ---- Write v4 DB (cameras_db_v4.bin) if OSM PBF provided ----
+    blob_v4 = None
+    crc_v4 = None
+    if osm_pbf and os.path.exists(osm_pbf):
+        grid_v4, adj_v4 = load_osm_road_graph_v4(osm_pbf)
+        enrich_records_v4(records, grid_v4, adj_v4)
+
+        packed_v4 = bytearray()
+        num_recs = len(records)
+        num_blocks = (num_recs + 255) // 256
+        block_base_v4 = [0] * num_blocks
+        rel_off_v4 = [0xFFFF] * num_recs
+        poly_data_v4 = bytearray()
+
+        for b in range(num_blocks):
+            block_base_v4[b] = len(poly_data_v4)
+            start_i = b * 256
+            end_i = min(num_recs, start_i + 256)
+            for idx in range(start_i, end_i):
+                rec = records[idx]
+                pbytes = rec["v4_poly_bytes"]
+                npts = rec["v4_poly_pts"]
+                if npts > 0 and pbytes:
+                    ro = len(poly_data_v4) - block_base_v4[b]
+                    assert ro < 0xFFFF, f"Block {b} v4 poly overflow: {ro}"
+                    rel_off_v4[idx] = ro
+                    poly_data_v4 += pbytes
+                v4_flags = (
+                    (rec["flags"] & CAM_FLAG_SCHOOL_ZONE)
+                    | ((rec["v4_dir_conf"] & 0x03) << 1)
+                    | (CAM_FLAG_POLY_BIDIR if rec["v4_poly_bidir"] else 0)
+                    | ((npts & 0x0F) << 4)
+                )
+                packed_v4 += struct.pack(
+                    "<iiBBBBHH",
+                    rec["lat_e6"], rec["lon_e6"],
+                    rec["spd"], rec["ctype"], rec["v4_travel_brg_u8"], v4_flags,
+                    rec["partner_idx"], rec["sctn_len_m"],
+                )
+
+        poly_index_v4 = struct.pack(f"<{num_blocks}I", *block_base_v4) + struct.pack(f"<{num_recs}H", *rel_off_v4)
+        header_size_v4 = 48
+        grid_off_v4 = header_size_v4
+        recs_off_v4 = grid_off_v4 + len(grid_bytes)
+        poly_idx_off_v4 = recs_off_v4 + len(packed_v4)
+        poly_dat_off_v4 = poly_idx_off_v4 + len(poly_index_v4)
+        payload_v4 = grid_bytes + bytes(packed_v4) + poly_index_v4 + bytes(poly_data_v4)
+        total_v4 = header_size_v4 + len(payload_v4)
+        assert total_v4 <= PARTITION_SIZE_BYTES, f"v4 DB too large: {total_v4} > {PARTITION_SIZE_BYTES}"
+        crc_v4 = zlib.crc32(payload_v4) & 0xFFFFFFFF
+
+        header_v4 = struct.pack(
+            "<4sHHIIHHIIIIIII",
+            b"TCAM", 4, header_size_v4, DATASET_DATE, stats["kept"],
+            GRID_ROWS, GRID_COLS, grid_off_v4, recs_off_v4, crc_v4,
+            poly_idx_off_v4, poly_dat_off_v4, total_v4, 1,
+        )
+        assert len(header_v4) == 48
+        blob_v4 = header_v4 + payload_v4
+        bin_v4_path = os.path.join(out_dir, "cameras_db_v4.bin")
+        with open(bin_v4_path, "wb") as f:
+            f.write(blob_v4)
+        print(f"[build-v4] blob={len(blob_v4)} B ({len(blob_v4)/1024:.1f} KB / {PARTITION_SIZE_BYTES/1024:.0f} KB), "
+              f"polyIdx={len(poly_index_v4)}B, polyData={len(poly_data_v4)}B, crc=0x{crc_v4:08X}")
+
     if manifest_path and os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as mf:
             mdata = json.load(mf)
@@ -824,6 +1229,17 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
                 mdata["camdb_v3_size"] = len(blob_v3)
                 mdata["camdb_v3_crc"] = new_crc_v3
                 mdata["camdb_v3_url"] = "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v3.bin"
+                changed = True
+        if blob_v4 is not None:
+            new_crc_v4 = f"0x{crc_v4:08X}"
+            if (new_crc_v4 != mdata.get("camdb_v4_crc", "")
+                    or int(mdata.get("camdb_v4_date", 0)) < DATASET_DATE
+                    or "camdb_v4_url" not in mdata):
+                mdata["camdb_v4_date"] = DATASET_DATE
+                mdata["camdb_v4_count"] = stats["kept"]
+                mdata["camdb_v4_size"] = len(blob_v4)
+                mdata["camdb_v4_crc"] = new_crc_v4
+                mdata["camdb_v4_url"] = "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v4.bin"
                 changed = True
         if changed:
             with open(manifest_path, "w", encoding="utf-8") as mf:
