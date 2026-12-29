@@ -1,12 +1,17 @@
 {
-  "fw_version": "2.11",
-  "fw_version_code": 211,
-  "fw_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/firmware/tesla-display-v2.11.bin",
-  "fw_sha256": "4579d2092c672d779bf4feeefdbd757936388481e8e322e144123a5995e25857",
-  "fw_size": 2048336,
+  "fw_version": "2.12",
+  "fw_version_code": 212,
+  "fw_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/firmware/tesla-display-v2.12.bin",
+  "fw_sha256": "56cff222ea81c4c31b1f3b21380e791500f60dbd088c4885cf789e80ab6fe1d7",
+  "fw_size": 2059344,
   "camdb_date": 20261209,
   "camdb_count": 30259,
   "camdb_size": 503380,
   "camdb_crc": "0xEB8E491F",
-  "camdb_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db.bin"
+  "camdb_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db.bin",
+  "camdb_v3_date": 20261209,
+  "camdb_v3_count": 30259,
+  "camdb_v3_size": 755000,
+  "camdb_v3_crc": "0xCE3641C3",
+  "camdb_v3_url": "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v3.bin"
 }

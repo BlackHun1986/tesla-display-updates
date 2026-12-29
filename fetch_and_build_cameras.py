@@ -2,43 +2,42 @@
 """
 Download & compile Korean National Speed Camera DB (전국무인교통단속카메라표준데이터)
 from 공공데이터포털 (https://www.data.go.kr/data/15028200/standard.do)
-into a self-contained, versioned binary blob (cameras_db.bin) and PROGMEM header (cameras_db.h).
+into self-contained, versioned binary blobs:
+  - cameras_db.bin    (Format v2, backward compatible with firmware <= v2.11)
+  - cameras_db_v3.bin (Format v3, with per-camera travelBearing, dirConf, and approach polylines)
 
-Binary format v2:
-  Header (32 bytes, little-endian):
-    magic[4]        = "TCAM"
-    formatVersion   = 2 (uint16)
-    headerSize      = 32 (uint16)
-    datasetDate     = YYYYMMDD (uint32)
-    recordCount     = N (uint32)
-    gridRows        = 60 (uint16)
-    gridCols        = 80 (uint16)
-    gridOffset      = 32 (uint32)
-    recordsOffset   = 32 + (gridRows*gridCols + 1)*4 (uint32)
-    crc32           = IEEE CRC32 of [gridOffset .. end] (uint32)
-  Grid index: (gridRows * gridCols + 1) uint32 offsets into records[]
+Binary format v3:
+  Header (48 bytes, little-endian):
+    [0..31]  Same 32-byte header as v2, with formatVersion=3, headerSize=48, gridOffset=48
+    [32..35] polyIndexOffset (uint32): offset to blockBase[numBlocks] (uint32) + relOff[N] (uint16)
+    [36..39] polyDataOffset  (uint32): offset to packed int8 (dx2m, dy2m) delta pairs
+    [40..43] totalSize       (uint32): exact total blob length in bytes
+    [44..47] reserved        (uint32): 0
+  CRC32 covers [gridOffset .. totalSize).
   Records (16 bytes each, packed):
     int32  latE6
     int32  lonE6
     uint8  limitKmh
     uint8  type         (1=과속, 2=신호/과속, 3=구간시점, 4=구간종점, 5=다기능)
-    uint8  dirFlag      (0=unknown, 1=상행, 2=하행, 3=양방향)
-    uint8  flags        (bit0=어린이보호구역)
-    uint16 partnerIdx   (0xFFFF if none; paired section end/start index in records[])
+    uint8  travelBearing (v3: 0..255 => 0..360 deg, step 360/256; v2: dirFlag 0..3)
+    uint8  flags        (bit0=어린이보호구역, bits1..2=dirConf 0/1/2, bit3=POLY_BIDIR, bits4..7=polyPts 0..15)
+    uint16 partnerIdx   (0xFFFF if none)
     uint16 sectionLenM  (section length in meters, 0 if N/A)
 
 Usage:
-  python3 fetch_and_build_cameras.py [--fetch] [--raw PATH] [--out-dir DIR]
+  python3 fetch_and_build_cameras.py [--fetch] [--raw PATH] [--osm-pbf PATH] [--out-dir DIR] [--no-header] [--update-manifest PATH]
 """
 import argparse
+import collections
+import datetime
 import json
 import math
 import os
+import re
 import struct
+import time
 import urllib.parse
 import urllib.request
-import re
-import datetime
 import zlib
 
 SOURCE_URL = "https://www.data.go.kr/data/15028200/standard.do"
@@ -57,6 +56,30 @@ CAM_TYPE_SECTION_START = 3  # 구간단속 시점
 CAM_TYPE_SECTION_END   = 4  # 구간단속 종점
 CAM_TYPE_MULTI_SPEED   = 5  # 다기능/과속
 
+CAM_DIR_NONE = 0
+CAM_DIR_LOW  = 1
+CAM_DIR_HIGH = 2
+
+CAM_FLAG_SCHOOL_ZONE = 0x01
+CAM_FLAG_POLY_BIDIR  = 0x08
+
+SLOT_SIZE_BYTES = 0xC0000  # 768 KB (786,432 bytes)
+MAX_V3_BYTES    = 755_000  # Keep >31 KB headroom for future weekly growth
+
+SKIP_HW = {
+    "footway", "path", "steps", "cycleway", "pedestrian", "track",
+    "corridor", "bridleway", "construction", "proposed", "platform",
+    "elevator", "via_ferrata", "raceway", "service",
+}
+HW_PRIORITY = {
+    "motorway": 0, "motorway_link": 1, "trunk": 1, "trunk_link": 2,
+    "primary": 2, "primary_link": 3, "secondary": 3, "secondary_link": 4,
+    "tertiary": 4, "tertiary_link": 5, "unclassified": 6, "residential": 7,
+}
+WEAK_SIDO = {
+    "경상남도", "전라남도", "광주광역시", "전남광주통합특별시", "충청남도",
+}
+
 HEADERS = {
     "Referer": SOURCE_URL,
     "X-Requested-With": "XMLHttpRequest",
@@ -70,7 +93,9 @@ def fetch_json(url):
         return json.loads(resp.read().decode("utf-8"))
 
 def download_raw(raw_path):
-    os.makedirs(os.path.dirname(raw_path), exist_ok=True)
+    d = os.path.dirname(raw_path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     meta = fetch_json("https://www.data.go.kr/download/columList.json?pk=15028200&ext=JSON")
     total = meta["totalCount"]
     svc_table = meta["tableVO"]["svcTableNm"]
@@ -127,18 +152,28 @@ def haversine_m(lat1, lon1, lat2, lon2):
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
-    a = math.sin(dp/2)**2 + math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
     return 2 * r * math.asin(min(1.0, math.sqrt(a)))
+
+def flat_dist_brg(lat1, lon1, lat2, lon2):
+    cos_lat = math.cos(math.radians(lat1))
+    dy = (lat2 - lat1) * 111320.0
+    dx = (lon2 - lon1) * 111320.0 * cos_lat
+    d = math.hypot(dx, dy)
+    b = math.degrees(math.atan2(dx, dy)) % 360.0
+    return d, b
+
+def adiff(a, b):
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+def norm_name(n):
+    return re.sub(r"\s+", "", n or "")
 
 def parse_section_len_m(v):
     x = parse_float(v)
     if x is None or x <= 0:
         return 0
-    # In data.go.kr standard data, OVRSPD_REGLT_SCTN_LT is in meters (e.g. 5200) or km (e.g. 7.97)
-    if x < 100.0:
-        m = int(round(x * 1000.0))
-    else:
-        m = int(round(x))
+    m = int(round(x * 1000.0)) if x < 100.0 else int(round(x))
     return min(65535, max(0, m))
 
 def classify_record(r):
@@ -167,12 +202,14 @@ def classify_record(r):
     drc = str(r.get("ROAD_ROUTE_DRC", "")).strip().lstrip("0")
     dir_flag = int(drc) if drc in ("1", "2", "3") else 0
     prtc = str(r.get("PRTCAREA_TYPE", "")).strip().lstrip("0")
-    flags = 1 if prtc == "2" else 0
+    flags = CAM_FLAG_SCHOOL_ZONE if prtc == "2" else 0
     sctn_len_m = parse_section_len_m(r.get("OVRSPD_REGLT_SCTN_LT")) if ctype in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END) else 0
     road_nm = str(r.get("ROAD_ROUTE_NM", "")).strip()
     road_no = str(r.get("ROAD_ROUTE_NO", "")).strip()
     itlpc = str(r.get("ITLPC", "")).strip()
-    return (spd, ctype, dir_flag, flags, sctn_len_m, road_nm, road_no, itlpc)
+    sido = str(r.get("CTPRVN_NM", "")).strip()
+    road_knd = str(r.get("ROAD_KND", "")).strip()
+    return (spd, ctype, dir_flag, flags, sctn_len_m, road_nm, road_no, itlpc, sido, road_knd)
 
 def detect_dataset_date(fallback_date):
     try:
@@ -188,7 +225,367 @@ def detect_dataset_date(fallback_date):
         print(f"[fetch] dateModified detect fallback ({e})")
     return fallback_date
 
-def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_date=None):
+
+# ===================== OSM Road Graph & Approach Polyline Builder =====================
+
+OSM_CELL = 0.005
+
+def load_osm_road_graph(pbf_path):
+    import osmium
+    t0 = time.time()
+    grid = collections.defaultdict(list)
+    adj = collections.defaultdict(list)
+
+    class RoadHandler(osmium.SimpleHandler):
+        def __init__(self):
+            super().__init__()
+            self.way_count = 0
+            self.seg_count = 0
+
+        def way(self, w):
+            hw = w.tags.get("highway")
+            if not hw or hw in SKIP_HW:
+                return
+            pts = []
+            for nd in w.nodes:
+                if nd.location.valid():
+                    pts.append((nd.location.lat, nd.location.lon, nd.ref))
+            if len(pts) < 2:
+                return
+            self.way_count += 1
+            oneway = w.tags.get("oneway", "")
+            ow = 0
+            if oneway in ("yes", "true", "1") or hw in ("motorway", "motorway_link"):
+                ow = 1
+            elif oneway == "-1":
+                ow = -1
+            nname = norm_name(w.tags.get("name", ""))
+            wid = w.id
+            for i in range(len(pts) - 1):
+                a = pts[i]; b = pts[i + 1]
+                if a[0] == b[0] and a[1] == b[1]:
+                    continue
+                d, brg = flat_dist_brg(a[0], a[1], b[0], b[1])
+                if d < 0.5:
+                    continue
+                seg = (a[0], a[1], b[0], b[1], a[2], b[2], d, brg, nname, hw, ow, wid)
+                mlat = (a[0] + b[0]) * 0.5
+                mlon = (a[1] + b[1]) * 0.5
+                grid[(int(mlat / OSM_CELL), int(mlon / OSM_CELL))].append(seg)
+                # Edge direction: 0=both, +1=legal forward, -1=illegal forward (only legal backward)
+                adj[a[2]].append((b[2], b[0], b[1], d, brg, nname, hw, 1 if ow == 1 else (-1 if ow == -1 else 0)))
+                rev_brg = (brg + 180.0) % 360.0
+                adj[b[2]].append((a[2], a[0], a[1], d, rev_brg, nname, hw, -1 if ow == 1 else (1 if ow == -1 else 0)))
+                self.seg_count += 1
+
+    h = RoadHandler()
+    h.apply_file(pbf_path, locations=True)
+    print(f"[osm] parsed {pbf_path} in {time.time()-t0:.1f}s: {h.way_count} ways, {h.seg_count} segs, {len(adj)} nodes")
+    return grid, adj
+
+
+def seg_geo(lat, lon, s):
+    kx = 111320.0 * math.cos(math.radians(lat))
+    ky = 111320.0
+    px, py = lon * kx, lat * ky
+    ax, ay = s[1] * kx, s[0] * ky
+    bx, by = s[3] * kx, s[2] * ky
+    dx, dy = bx - ax, by - ay
+    L2 = dx * dx + dy * dy
+    if L2 <= 0.0:
+        return None
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / L2))
+    qx, qy = ax + t * dx, ay + t * dy
+    d = math.hypot(px - qx, py - qy)
+    cross = dx * (py - ay) - dy * (px - ax)
+    qlat = s[0] + t * (s[2] - s[0])
+    qlon = s[1] + t * (s[3] - s[1])
+    return d, cross, t, qlat, qlon
+
+
+def walk_road(adj, start_lat, start_lon, first_nid, first_lat, first_lon,
+              walk_brg, road_name, road_hw, target_m, walk_against_traffic=True):
+    """Walk along OSM road graph up to target_m meters from (start_lat, start_lon) toward first_nid."""
+    pts = [(start_lat, start_lon)]
+    d0, b0 = flat_dist_brg(start_lat, start_lon, first_lat, first_lon)
+    if d0 >= target_m:
+        frac = target_m / d0
+        pts.append((start_lat + frac * (first_lat - start_lat), start_lon + frac * (first_lon - start_lon)))
+        return pts
+    if d0 > 0.5:
+        pts.append((first_lat, first_lon))
+        cur_brg = b0
+    else:
+        cur_brg = walk_brg
+    traveled = d0
+    cur_nid = first_nid
+    cur_lat, cur_lon = first_lat, first_lon
+    visited = {first_nid}
+
+    for _ in range(60):
+        if traveled >= target_m:
+            break
+        edges = adj.get(cur_nid)
+        if not edges:
+            break
+        best = None
+        best_score = 1e9
+        for (nnid, nlat, nlon, elen, ebrg, ename, ehw, eow) in edges:
+            if nnid in visited:
+                continue
+            # If walking against traffic (upstream from camera), we need traffic flowing nnid -> cur_nid,
+            # which means edge cur_nid -> nnid has eow in (0, -1) (NOT +1).
+            # If walking with traffic (downstream), we need eow in (0, +1) (NOT -1).
+            if walk_against_traffic and eow == 1:
+                continue
+            if not walk_against_traffic and eow == -1:
+                continue
+            turn = adiff(ebrg, cur_brg)
+            if turn > 65.0:
+                continue
+            score = turn
+            if road_name and ename == road_name:
+                score -= 20.0
+            if ehw == road_hw:
+                score -= 8.0
+            if score < best_score:
+                best_score = score
+                best = (nnid, nlat, nlon, elen, ebrg)
+        if best is None:
+            break
+        nnid, nlat, nlon, elen, ebrg = best
+        if traveled + elen >= target_m:
+            rem = target_m - traveled
+            frac = rem / max(elen, 1e-6)
+            pts.append((cur_lat + frac * (nlat - cur_lat), cur_lon + frac * (nlon - cur_lon)))
+            traveled = target_m
+            break
+        pts.append((nlat, nlon))
+        visited.add(nnid)
+        traveled += elen
+        cur_nid, cur_lat, cur_lon, cur_brg = nnid, nlat, nlon, ebrg
+    return pts
+
+
+def dp_simplify_xy(pts_xy, eps):
+    if len(pts_xy) <= 2:
+        return pts_xy
+    ax, ay = pts_xy[0]
+    bx, by = pts_xy[-1]
+    dx, dy = bx - ax, by - ay
+    L = math.hypot(dx, dy)
+    max_d = -1.0
+    max_i = 0
+    for i in range(1, len(pts_xy) - 1):
+        px, py = pts_xy[i]
+        if L < 1e-6:
+            d = math.hypot(px - ax, py - ay)
+        else:
+            d = abs(dx * (py - ay) - dy * (px - ax)) / L
+        if d > max_d:
+            max_d = d
+            max_i = i
+    if max_d > eps:
+        left = dp_simplify_xy(pts_xy[:max_i + 1], eps)
+        right = dp_simplify_xy(pts_xy[max_i:], eps)
+        return left[:-1] + right
+    return [pts_xy[0], pts_xy[-1]]
+
+
+def encode_poly_deltas(cam_lat, cam_lon, latlon_pts, max_pts=5, eps=5.5):
+    """Convert lat/lon polyline to packed int8 (dx2m, dy2m) delta pairs relative to camera."""
+    if len(latlon_pts) < 2:
+        return b"", 0
+    cos_lat = math.cos(math.radians(cam_lat))
+    xy = [((lo - cam_lon) * 111320.0 * cos_lat, (la - cam_lat) * 111320.0) for (la, lo) in latlon_pts]
+
+    # Increase tolerance until point count <= max_pts
+    cur_eps = eps
+    simp = dp_simplify_xy(xy, cur_eps)
+    while len(simp) > max_pts and cur_eps < 40.0:
+        cur_eps *= 1.35
+        simp = dp_simplify_xy(xy, cur_eps)
+    if len(simp) > max_pts:
+        # Uniform subsample keeping endpoints
+        idxs = [int(round(i * (len(simp) - 1) / (max_pts - 1))) for i in range(max_pts)]
+        simp = [simp[i] for i in idxs]
+
+    # Ensure each delta step fits in int8 * 2m ([-240m, +240m])
+    subdivided = [simp[0]]
+    px, py = 0.0, 0.0  # camera origin
+    for (nx, ny) in simp:
+        dx, dy = nx - px, ny - py
+        max_step = max(abs(dx), abs(dy))
+        if max_step > 240.0:
+            segs = int(math.ceil(max_step / 220.0))
+            for k in range(1, segs + 1):
+                subdivided.append((px + dx * k / segs, py + dy * k / segs))
+        else:
+            if not (nx == subdivided[-1][0] and ny == subdivided[-1][1]):
+                subdivided.append((nx, ny))
+        px, py = nx, ny
+
+    if len(subdivided) > 15:
+        subdivided = subdivided[:15]
+    if len(subdivided) < 2:
+        return b"", 0
+
+    out = bytearray()
+    cx, cy = 0, 0  # in 2m units
+    for (x, y) in subdivided:
+        tx = int(round(x / 2.0))
+        ty = int(round(y / 2.0))
+        ddx = max(-127, min(127, tx - cx))
+        ddy = max(-127, min(127, ty - cy))
+        out += struct.pack("<bb", ddx, ddy)
+        cx += ddx
+        cy += ddy
+    return bytes(out), len(subdivided)
+
+
+def enrich_records_v3(records, grid, adj):
+    """Compute travelBearing, dirConf, and approach polylines for all records."""
+    t0 = time.time()
+    stats = collections.Counter()
+    candidates_poly = []  # (priority_tuple, rec_idx, poly_bytes, n_pts, is_bidir)
+
+    for idx, rec in enumerate(records):
+        rec["travel_brg_u8"] = 0
+        rec["dir_conf"] = CAM_DIR_NONE
+        rec["poly_bytes"] = b""
+        rec["poly_pts"] = 0
+        rec["poly_bidir"] = False
+
+        # Section cameras keep unknown direction & no polyline
+        if rec["ctype"] in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END):
+            stats["section_unknown"] += 1
+            continue
+
+        lat, lon = rec["lat"], rec["lon"]
+        rn = norm_name(rec["road_nm"])
+        r0 = int(lat / OSM_CELL)
+        c0 = int(lon / OSM_CELL)
+        cands = []
+        for dr in (-1, 0, 1):
+            for dc in (-1, 0, 1):
+                for s in grid.get((r0 + dr, c0 + dc), ()):
+                    g = seg_geo(lat, lon, s)
+                    if g and g[0] <= 55.0:
+                        cands.append((g, s))
+        if not cands:
+            stats["no_osm_road"] += 1
+            continue
+
+        named = [c for c in cands if rn and c[1][8] == rn]
+        pool = named if named else [c for c in cands if c[0][0] <= 35.0]
+        if not pool:
+            stats["no_osm_road"] += 1
+            continue
+
+        (d, cross, t, qlat, qlon), s = min(pool, key=lambda c: c[0][0])
+        wb = s[7]
+        ow = s[10]
+        hw = s[9]
+        sname = s[8]
+
+        # Determine bearing & confidence (skip dirFlag == 3 양방향)
+        travel_brg = None
+        dir_conf = CAM_DIR_NONE
+
+        if rec["dir_flag"] == 3:
+            stats["dir3_unknown"] += 1
+        else:
+            # 1) Unambiguous OSM oneway carriageway (94.5% verified)
+            if ow != 0 and d <= 20.0:
+                ow_brg = wb if ow == 1 else (wb + 180.0) % 360.0
+                opp = any(
+                    c[1][10] != 0
+                    and adiff((c[1][7] if c[1][10] == 1 else (c[1][7] + 180.0) % 360.0), ow_brg) > 130.0
+                    and c[0][0] <= 25.0
+                    for c in cands
+                )
+                if not opp:
+                    travel_brg = ow_brg
+                    dir_conf = CAM_DIR_HIGH
+                    stats["high_oneway"] += 1
+
+            # 2) Side-of-road offset (right side of travel direction)
+            if dir_conf == CAM_DIR_NONE:
+                weak = (rec["sido"] in WEAK_SIDO) or (rec["road_knd"] == "군도")
+                side_brg = wb if cross < 0.0 else (wb + 180.0) % 360.0
+                if not weak and 5.0 <= d <= 35.0:
+                    travel_brg = side_brg
+                    dir_conf = CAM_DIR_HIGH
+                    stats["high_offset"] += 1
+                elif not weak and 3.0 <= d < 5.0:
+                    travel_brg = side_brg
+                    dir_conf = CAM_DIR_LOW
+                    stats["low_offset"] += 1
+                else:
+                    stats["unknown_offset_or_weak"] += 1
+
+        if travel_brg is not None and dir_conf != CAM_DIR_NONE:
+            rec["travel_brg_u8"] = int(round((travel_brg % 360.0) * 256.0 / 360.0)) & 0xFF
+            rec["dir_conf"] = dir_conf
+
+        if travel_brg is not None and dir_conf == CAM_DIR_HIGH:
+            # Trace 1-way upstream approach polyline (~450 m opposite to travel_brg)
+            back_brg = (travel_brg + 180.0) % 360.0
+            if adiff(back_brg, wb) < 90.0:
+                first_nid, first_lat, first_lon = s[5], s[2], s[3]
+            else:
+                first_nid, first_lat, first_lon = s[4], s[0], s[1]
+            pts = walk_road(adj, qlat, qlon, first_nid, first_lat, first_lon,
+                            back_brg, sname or rn, hw, target_m=450.0, walk_against_traffic=True)
+            pbytes, npts = encode_poly_deltas(lat, lon, pts, max_pts=5, eps=5.5)
+            if npts >= 2:
+                prio = (0, HW_PRIORITY.get(hw, 8), idx)
+                candidates_poly.append((prio, idx, pbytes, npts, False))
+        elif d <= 30.0:
+            # Bidirectional corridor polyline (±350 m) for LOW-confidence & UNKNOWN point cameras
+            pts_a = walk_road(adj, qlat, qlon, s[4], s[0], s[1],
+                              (wb + 180.0) % 360.0, sname or rn, hw, target_m=350.0, walk_against_traffic=True)
+            pts_b = walk_road(adj, qlat, qlon, s[5], s[2], s[3],
+                              wb, sname or rn, hw, target_m=350.0, walk_against_traffic=False)
+            combined = list(reversed(pts_a[1:])) + [(qlat, qlon)] + pts_b[1:]
+            pbytes, npts = encode_poly_deltas(lat, lon, combined, max_pts=5, eps=6.5)
+            if npts >= 2:
+                prio = (1 if dir_conf == CAM_DIR_LOW else 2, HW_PRIORITY.get(hw, 8), idx)
+                candidates_poly.append((prio, idx, pbytes, npts, True))
+
+    # Pack polylines up to MAX_V3_BYTES budget
+    num_recs = len(records)
+    num_blocks = (num_recs + 255) // 256
+    base_v3_size = (
+        48  # header
+        + (GRID_ROWS * GRID_COLS + 1) * 4  # grid
+        + num_recs * 16  # records
+        + num_blocks * 4  # blockBase
+        + num_recs * 2  # relOff
+    )
+    poly_budget = MAX_V3_BYTES - base_v3_size
+    candidates_poly.sort(key=lambda x: x[0])
+
+    used_poly_bytes = 0
+    poly_kept = collections.Counter()
+    for (prio, idx, pbytes, npts, is_bidir) in candidates_poly:
+        if used_poly_bytes + len(pbytes) > poly_budget:
+            poly_kept["dropped_budget"] += 1
+            continue
+        records[idx]["poly_bytes"] = pbytes
+        records[idx]["poly_pts"] = npts
+        records[idx]["poly_bidir"] = is_bidir
+        used_poly_bytes += len(pbytes)
+        tier = "high" if prio[0] == 0 else ("low" if prio[0] == 1 else "bidir")
+        poly_kept[tier] += 1
+
+    print(f"[v3] enriched {num_recs} cams in {time.time()-t0:.1f}s")
+    print(f"[v3] dir stats: {dict(stats)}")
+    print(f"[v3] poly stats: {dict(poly_kept)} | used={used_poly_bytes}/{poly_budget} B")
+    return stats, poly_kept
+
+
+def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_date=None, osm_pbf=None):
     global DATASET_DATE
     if dataset_date:
         DATASET_DATE = dataset_date
@@ -219,8 +616,7 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
             stats["dropped_bad_coord"] += 1
             continue
 
-        spd, ctype, dir_flag, flags, sctn_len_m, road_nm, road_no, itlpc = cls
-        # Dedup key (~15m for normal, ~40m for multi-lane section gantries)
+        spd, ctype, dir_flag, flags, sctn_len_m, road_nm, road_no, itlpc, sido, road_knd = cls
         scale = 2500 if ctype in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END) else 6500
         dk = (int(round(lat * scale)), int(round(lon * scale)), spd, ctype)
         if dk in seen:
@@ -238,7 +634,8 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
             "lat_e6": lat_e6, "lon_e6": lon_e6,
             "spd": spd, "ctype": ctype, "dir_flag": dir_flag, "flags": flags,
             "sctn_len_m": sctn_len_m, "road_nm": road_nm, "road_no": road_no,
-            "itlpc": itlpc, "partner_idx": 0xFFFF,
+            "itlpc": itlpc, "sido": sido, "road_knd": road_knd,
+            "partner_idx": 0xFFFF,
         })
 
         stats["kept"] += 1
@@ -247,7 +644,6 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
         if rd:
             ref_dates.append(rd)
 
-    # Flatten into final sorted record list so indices are finalized before section pairing
     grid_offsets = []
     records = []
     for c_recs in cells:
@@ -262,7 +658,6 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
     ends   = [i for i, rec in enumerate(records) if rec["ctype"] == CAM_TYPE_SECTION_END]
     paired_count = 0
     used_ends = set()
-    sample_pairs = []
 
     for si in starts:
         s = records[si]
@@ -275,30 +670,23 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
             e = records[ei]
             if e["spd"] != s["spd"]:
                 continue
-            # Direction check when both specify 1 or 2
             if s["dir_flag"] in (1, 2) and e["dir_flag"] in (1, 2) and s["dir_flag"] != e["dir_flag"]:
                 continue
-            # Quick lat/lon pre-filter (~0.35 deg ≈ 38 km)
             if abs(s["lat"] - e["lat"]) > 0.35 or abs(s["lon"] - e["lon"]) > 0.45:
                 continue
             dist_m = haversine_m(s["lat"], s["lon"], e["lat"], e["lon"])
             if dist_m < 250.0 or dist_m > 35000.0:
                 continue
-
-            # Road route affinity
             same_road = False
             if s["road_nm"] and e["road_nm"] and (s["road_nm"] == e["road_nm"] or s["road_nm"] in e["road_nm"] or e["road_nm"] in s["road_nm"]):
                 same_road = True
             elif s["road_no"] and e["road_no"] and s["road_no"] == e["road_no"]:
                 same_road = True
-
             exp_len = s["sctn_len_m"] or e["sctn_len_m"]
             if exp_len > 0:
-                # Straight-line distance should be 0.45x .. 1.25x of road section length
                 if dist_m < exp_len * 0.40 or dist_m > exp_len * 1.25:
                     continue
                 len_err = abs(dist_m - exp_len * 0.90) / max(exp_len, 500.0)
-                # Bonus if both report nearly identical section length
                 both_len_bonus = 0.0
                 if s["sctn_len_m"] > 0 and e["sctn_len_m"] > 0:
                     if abs(s["sctn_len_m"] - e["sctn_len_m"]) <= max(200, exp_len * 0.08):
@@ -310,7 +698,6 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
                 if not same_road or dist_m > 18000.0:
                     continue
                 score = dist_m / 10000.0
-
             if score < best_score:
                 best_score = score
                 best_ei = ei
@@ -325,12 +712,11 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
             e["partner_idx"] = si
             e["sctn_len_m"] = min(65535, final_len)
             paired_count += 1
-            if len(sample_pairs) < 5:
-                sample_pairs.append((si, best_ei, s["lat"], s["lon"], e["lat"], e["lon"], s["spd"], final_len, int(best_dist), s["itlpc"], e["itlpc"]))
 
-    packed_records = bytearray()
+    # ---- Write v2 DB (cameras_db.bin) ----
+    packed_v2 = bytearray()
     for rec in records:
-        packed_records += struct.pack(
+        packed_v2 += struct.pack(
             "<iiBBBBHH",
             rec["lat_e6"], rec["lon_e6"],
             rec["spd"], rec["ctype"], rec["dir_flag"], rec["flags"],
@@ -338,48 +724,114 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
         )
 
     grid_bytes = struct.pack(f"<{len(grid_offsets)}I", *grid_offsets)
-    payload = grid_bytes + bytes(packed_records)
-    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    payload_v2 = grid_bytes + bytes(packed_v2)
+    crc_v2 = zlib.crc32(payload_v2) & 0xFFFFFFFF
 
-    header_size = 32
-    grid_offset = header_size
-    records_offset = header_size + len(grid_bytes)
-    header = struct.pack(
+    header_v2 = struct.pack(
         "<4sHHIIHHIII",
-        b"TCAM",
-        2,              # formatVersion = 2 (includes section partnerIdx & sectionLenM)
-        header_size,
-        DATASET_DATE,
-        stats["kept"],
-        GRID_ROWS,
-        GRID_COLS,
-        grid_offset,
-        records_offset,
-        crc,
+        b"TCAM", 2, 32, DATASET_DATE, stats["kept"],
+        GRID_ROWS, GRID_COLS, 32, 32 + len(grid_bytes), crc_v2,
     )
-    assert len(header) == 32
-    blob = header + payload
+    blob_v2 = header_v2 + payload_v2
+    bin_v2_path = os.path.join(out_dir, "cameras_db.bin")
+    with open(bin_v2_path, "wb") as f:
+        f.write(blob_v2)
+    print(f"[build-v2] blob={len(blob_v2)} B ({len(blob_v2)/1024:.1f} KB), count={stats['kept']}, crc=0x{crc_v2:08X}")
 
-    bin_path = os.path.join(out_dir, "cameras_db.bin")
-    with open(bin_path, "wb") as f:
-        f.write(blob)
+    # ---- Write v3 DB (cameras_db_v3.bin) if OSM PBF provided ----
+    blob_v3 = None
+    crc_v3 = None
+    if osm_pbf and os.path.exists(osm_pbf):
+        grid_osm, adj_osm = load_osm_road_graph(osm_pbf)
+        enrich_records_v3(records, grid_osm, adj_osm)
+
+        packed_v3 = bytearray()
+        num_recs = len(records)
+        num_blocks = (num_recs + 255) // 256
+        block_base = [0] * num_blocks
+        rel_off = [0xFFFF] * num_recs
+        poly_data = bytearray()
+
+        for b in range(num_blocks):
+            block_base[b] = len(poly_data)
+            start_i = b * 256
+            end_i = min(num_recs, start_i + 256)
+            for idx in range(start_i, end_i):
+                rec = records[idx]
+                pbytes = rec["poly_bytes"]
+                npts = rec["poly_pts"]
+                if npts > 0 and pbytes:
+                    ro = len(poly_data) - block_base[b]
+                    assert ro < 0xFFFF, f"Block {b} poly overflow: {ro}"
+                    rel_off[idx] = ro
+                    poly_data += pbytes
+                v3_flags = (
+                    (rec["flags"] & CAM_FLAG_SCHOOL_ZONE)
+                    | ((rec["dir_conf"] & 0x03) << 1)
+                    | (CAM_FLAG_POLY_BIDIR if rec["poly_bidir"] else 0)
+                    | ((npts & 0x0F) << 4)
+                )
+                packed_v3 += struct.pack(
+                    "<iiBBBBHH",
+                    rec["lat_e6"], rec["lon_e6"],
+                    rec["spd"], rec["ctype"], rec["travel_brg_u8"], v3_flags,
+                    rec["partner_idx"], rec["sctn_len_m"],
+                )
+
+        poly_index_bytes = struct.pack(f"<{num_blocks}I", *block_base) + struct.pack(f"<{num_recs}H", *rel_off)
+        header_size_v3 = 48
+        grid_off_v3 = header_size_v3
+        recs_off_v3 = grid_off_v3 + len(grid_bytes)
+        poly_idx_off_v3 = recs_off_v3 + len(packed_v3)
+        poly_dat_off_v3 = poly_idx_off_v3 + len(poly_index_bytes)
+        payload_v3 = grid_bytes + bytes(packed_v3) + poly_index_bytes + bytes(poly_data)
+        total_v3 = header_size_v3 + len(payload_v3)
+        assert total_v3 <= SLOT_SIZE_BYTES, f"v3 DB too large: {total_v3} > {SLOT_SIZE_BYTES}"
+        crc_v3 = zlib.crc32(payload_v3) & 0xFFFFFFFF
+
+        header_v3 = struct.pack(
+            "<4sHHIIHHIIIIIII",
+            b"TCAM", 3, header_size_v3, DATASET_DATE, stats["kept"],
+            GRID_ROWS, GRID_COLS, grid_off_v3, recs_off_v3, crc_v3,
+            poly_idx_off_v3, poly_dat_off_v3, total_v3, 0,
+        )
+        assert len(header_v3) == 48
+        blob_v3 = header_v3 + payload_v3
+        bin_v3_path = os.path.join(out_dir, "cameras_db_v3.bin")
+        with open(bin_v3_path, "wb") as f:
+            f.write(blob_v3)
+        print(f"[build-v3] blob={len(blob_v3)} B ({len(blob_v3)/1024:.1f} KB / {SLOT_SIZE_BYTES/1024:.0f} KB), "
+              f"polyIdx={len(poly_index_bytes)}B, polyData={len(poly_data)}B, crc=0x{crc_v3:08X}")
 
     if manifest_path and os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as mf:
             mdata = json.load(mf)
-        old_crc = mdata.get("camdb_crc", "")
-        new_crc = f"0x{crc:08X}"
-        if new_crc != old_crc or int(mdata.get("camdb_date", 0)) < DATASET_DATE:
+        changed = False
+        new_crc_v2 = f"0x{crc_v2:08X}"
+        if new_crc_v2 != mdata.get("camdb_crc", "") or int(mdata.get("camdb_date", 0)) < DATASET_DATE:
             mdata["camdb_date"] = DATASET_DATE
             mdata["camdb_count"] = stats["kept"]
-            mdata["camdb_size"] = len(blob)
-            mdata["camdb_crc"] = new_crc
+            mdata["camdb_size"] = len(blob_v2)
+            mdata["camdb_crc"] = new_crc_v2
+            changed = True
+        if blob_v3 is not None:
+            new_crc_v3 = f"0x{crc_v3:08X}"
+            if (new_crc_v3 != mdata.get("camdb_v3_crc", "")
+                    or int(mdata.get("camdb_v3_date", 0)) < DATASET_DATE
+                    or "camdb_v3_url" not in mdata):
+                mdata["camdb_v3_date"] = DATASET_DATE
+                mdata["camdb_v3_count"] = stats["kept"]
+                mdata["camdb_v3_size"] = len(blob_v3)
+                mdata["camdb_v3_crc"] = new_crc_v3
+                mdata["camdb_v3_url"] = "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v3.bin"
+                changed = True
+        if changed:
             with open(manifest_path, "w", encoding="utf-8") as mf:
                 json.dump(mdata, mf, indent=2)
                 mf.write("\n")
-            print(f"[manifest] updated {manifest_path}: date={DATASET_DATE} crc={new_crc}")
+            print(f"[manifest] updated {manifest_path}")
         else:
-            print(f"[manifest] unchanged (crc={new_crc})")
+            print(f"[manifest] unchanged")
 
     if not write_header:
         return
@@ -387,29 +839,20 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
     h_path = os.path.join(out_dir, "cameras_db.h")
     with open(h_path, "w", encoding="utf-8") as f:
         f.write("// Auto-generated by fetch_and_build_cameras.py — DO NOT EDIT\n")
-        f.write(f"// Source: {SOURCE_URL}\n")
-        f.write(f"// Dataset date: {DATASET_DATE} | Format v2 | Records: {stats['kept']} | Section pairs: {paired_count} | Size: {len(blob)} bytes | CRC32: 0x{crc:08X}\n")
         f.write("#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#include <pgmspace.h>\n\n")
-        f.write(f"static constexpr size_t CAMERAS_DB_BLOB_LEN = {len(blob)};\n")
+        f.write(f"static constexpr size_t CAMERAS_DB_BLOB_LEN = {len(blob_v2)};\n")
         f.write("alignas(4) static const uint8_t CAMERAS_DB_BLOB[] PROGMEM = {\n")
-        for i in range(0, len(blob), 16):
-            chunk = blob[i:i+16]
+        for i in range(0, len(blob_v2), 16):
+            chunk = blob_v2[i:i+16]
             f.write("  " + ",".join(f"0x{b:02X}" for b in chunk) + ",\n")
         f.write("};\n")
 
-    print(f"[build] stats: {stats}")
-    print(f"[build] types: {type_counts} (1=과속, 2=신호/과속, 3=구간시점, 4=구간종점, 5=다기능)")
-    print(f"[build] section pairing: {paired_count}/{len(starts)} starts paired with ends ({len(ends)} ends)")
-    print(f"[build] ref_date range: {min(ref_dates)} .. {max(ref_dates)}")
-    print(f"[build] blob={len(blob)} bytes ({len(blob)/1024:.1f} KB), grid={len(grid_bytes)}B, records={len(packed_records)}B, crc=0x{crc:08X}")
-    print("[build] sample section pairs:")
-    for p in sample_pairs:
-        print(f"  start[{p[0]}]->end[{p[1]}] ({p[2]:.5f},{p[3]:.5f})->({p[4]:.5f},{p[5]:.5f}) lim={p[6]} len={p[7]}m direct={p[8]}m | {p[9]} -> {p[10]}")
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--fetch", action="store_true", help="Re-download raw JSON from data.go.kr")
     ap.add_argument("--raw", default="raw_cameras.json")
+    ap.add_argument("--osm-pbf", default=None, help="Path to south-korea-latest.osm.pbf for v3 DB")
     ap.add_argument("--out-dir", default=".")
     ap.add_argument("--no-header", action="store_true", help="Skip generating cameras_db.h")
     ap.add_argument("--update-manifest", default=None, help="Path to manifest.json to update")
@@ -418,4 +861,5 @@ if __name__ == "__main__":
     if args.fetch or not os.path.exists(args.raw):
         detected_date = detect_dataset_date(int(datetime.date.today().strftime("%Y%m%d")))
         download_raw(args.raw)
-    build_db(args.raw, args.out_dir, write_header=not args.no_header, manifest_path=args.update_manifest, dataset_date=detected_date)
+    build_db(args.raw, args.out_dir, write_header=not args.no_header,
+             manifest_path=args.update_manifest, dataset_date=detected_date, osm_pbf=args.osm_pbf)

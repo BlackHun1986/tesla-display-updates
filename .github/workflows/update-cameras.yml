@@ -20,24 +20,26 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Fetch data.go.kr & rebuild cameras_db.bin
+      - name: Install osmium
+        run: pip install --no-cache-dir osmium
+
+      - name: Download South Korea OSM road extract (Geofabrik)
         run: |
-          python3 fetch_and_build_cameras.py \
-            --fetch \
-            --raw /tmp/raw_cameras.json \
-            --out-dir . \
-            --no-header \
-            --update-manifest manifest.json
+          curl -fSL --retry 3 --retry-delay 5             https://download.geofabrik.de/asia/south-korea-latest.osm.pbf             -o /tmp/south-korea-latest.osm.pbf
+
+      - name: Fetch data.go.kr & rebuild cameras_db.bin + cameras_db_v3.bin
+        run: |
+          python3 fetch_and_build_cameras.py             --fetch             --raw /tmp/raw_cameras.json             --osm-pbf /tmp/south-korea-latest.osm.pbf             --out-dir .             --no-header             --update-manifest manifest.json
 
       - name: Commit & push if camera DB changed
         run: |
-          if git diff --quiet cameras_db.bin manifest.json; then
+          if git diff --quiet cameras_db.bin cameras_db_v3.bin manifest.json; then
             echo "No changes to camera DB."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           DATE=$(python3 -c 'import json; print(json.load(open("manifest.json"))["camdb_date"])')
-          git add cameras_db.bin manifest.json
+          git add cameras_db.bin cameras_db_v3.bin manifest.json
           git commit -m "chore: update speed camera DB ($DATE)"
           git push
