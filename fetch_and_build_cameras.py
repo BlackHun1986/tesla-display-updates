@@ -779,7 +779,140 @@ def encode_poly_v4(cam_lat, cam_lon, latlon_pts, meta_byte, max_pts=14, eps=5.0)
     return bytes(out), len(simp)
 
 
-def enrich_records_v4(records, grid, adj):
+
+# ===================== v5 ITLPC Arrow Direction Recovery (Offline OSM Gazetteer) =====================
+
+GAZ_SUFS = ("사거리", "삼거리", "네거리", "오거리", "육거리", "교차로", "로터리", "앞", "부근", "입구", "건너편",
+            "방향", "방면", "쪽", "진입", "진출", "역", "초교", "초등학교", "중학교", "고등학교", "아파트")
+
+def _gaz_norm(s):
+    return re.sub(r"\s+", "", str(s or "").strip(" ()[]:,.-·"))
+
+def _gaz_add(gaz, nm, la, lo, pri):
+    nm = _gaz_norm(nm)
+    if len(nm) < 2:
+        return
+    gaz[nm].append((la, lo, pri))
+    for suf in ("사거리", "삼거리", "네거리", "오거리", "교차로", "역", "초등학교", "초교", "아파트"):
+        if nm.endswith(suf) and len(nm) - len(suf) >= 2:
+            gaz[nm[:-len(suf)]].append((la, lo, pri + 1))
+            break
+
+def build_offline_gazetteer(pbf_path, records):
+    import osmium
+    t0 = time.time()
+    gaz = collections.defaultdict(list)
+
+    class GazHandler(osmium.SimpleHandler):
+        def node(self, n):
+            nm = n.tags.get("name")
+            if nm and n.location.valid():
+                _gaz_add(gaz, nm, n.location.lat, n.location.lon, 0)
+        def way(self, w):
+            nm = w.tags.get("name")
+            if not nm:
+                return
+            pts = [(nd.location.lat, nd.location.lon) for nd in w.nodes if nd.location.valid()]
+            if not pts:
+                return
+            if w.tags.get("highway"):
+                for p in (pts[0], pts[len(pts)//2], pts[-1]):
+                    _gaz_add(gaz, nm, p[0], p[1], 2)
+            else:
+                m = pts[len(pts)//2]
+                _gaz_add(gaz, nm, m[0], m[1], 0)
+
+    GazHandler().apply_file(pbf_path, locations=True)
+    # Also add each camera's own leading landmark name (never paren/arrow destinations)
+    for rec in records:
+        it = rec.get("itlpc", "")
+        lead = re.split(r"[\(→▶➡]|->", it)[0].strip()
+        tok = lead.split()[0] if lead else ""
+        if len(tok) >= 3:
+            _gaz_add(gaz, tok, rec["lat_e6"] * 1e-6, rec["lon_e6"] * 1e-6, 2)
+    print(f"[osm-v5] offline gazetteer built in {time.time()-t0:.1f}s: {len(gaz)} names")
+    return gaz
+
+def _gaz_variants(raw_label):
+    s = _gaz_norm(raw_label)
+    if len(s) < 2:
+        return []
+    out = [s]
+    for suf in GAZ_SUFS:
+        if s.endswith(suf) and len(s) - len(suf) >= 2:
+            out.append(s[:-len(suf)])
+    if not s.endswith("역"):
+        out.append(s + "역")
+    if s.endswith("초") and len(s) >= 3:
+        out.append(s + "등학교")
+    return list(dict.fromkeys(out))
+
+def _gaz_locate(gaz, label, cam_lat, cam_lon, max_r=8000.0):
+    vs = _gaz_variants(label)
+    for vi, v in enumerate(vs):
+        pts = gaz.get(v)
+        if not pts:
+            continue
+        near = []
+        for (la, lo, pri) in pts:
+            if abs(la - cam_lat) > 0.08 or abs(lo - cam_lon) > 0.10:
+                continue
+            d, _ = flat_dist_brg(cam_lat, cam_lon, la, lo)
+            if 80.0 <= d <= max_r:
+                near.append((d, pri, la, lo))
+        if not near:
+            continue
+        near.sort(key=lambda x: x[0])
+        clusters = []
+        for item in near:
+            for cl in clusters:
+                d_cl, _ = flat_dist_brg(cl[0][2], cl[0][3], item[2], item[3])
+                if d_cl < 500.0:
+                    cl.append(item)
+                    break
+            else:
+                clusters.append([item])
+        if len(clusters) == 1 or (clusters[0][0][0] * 2.5 <= clusters[1][0][0]):
+            cl = clusters[0]
+            la_m = sum(x[2] for x in cl) / len(cl)
+            lo_m = sum(x[3] for x in cl) / len(cl)
+            d_m, _ = flat_dist_brg(cam_lat, cam_lon, la_m, lo_m)
+            return (la_m, lo_m, d_m, vi == 0)
+    return None
+
+def resolve_itlpc_ultra_ab(gaz, itlpc, cam_lat, cam_lon, road_axis_deg):
+    """High-precision Method (a): resolve (A->B) in ITLPC with camera-between-A-and-B geometric check."""
+    if not itlpc:
+        return None
+    s = itlpc.replace("-->", "→").replace("->", "→").replace("▶", "→").replace("➡", "→").replace("⇒", "→")
+    if "→" not in s or "↔" in s or "양방향" in s or "전방향" in s:
+        return None
+    left, right = s.split("→", 1)
+    a_txt = re.split(r"[(:,[\/]", left)[-1].strip(" ()[]")
+    b_txt = re.split(r"[)\],(\[\/]", right.strip())[0].strip(" ()[]")
+    a_txt = re.sub(r"(에서|방면|방향)$", "", a_txt).strip()
+    b_txt = re.sub(r"(방향|방면|쪽|진입|진출)$", "", b_txt).strip()
+    if len(a_txt) < 2 or len(b_txt) < 2:
+        return None
+    A = _gaz_locate(gaz, a_txt, cam_lat, cam_lon)
+    B = _gaz_locate(gaz, b_txt, cam_lat, cam_lon)
+    if not A or not B:
+        return None
+    dab, vbrg = flat_dist_brg(A[0], A[1], B[0], B[1])
+    if dab < 300.0:
+        return None
+    ax = road_axis_deg % 180.0
+    if min(adiff(vbrg, ax), adiff(vbrg, (ax + 180.0) % 360.0)) > 30.0:
+        return None
+    da, brg_ac = flat_dist_brg(A[0], A[1], cam_lat, cam_lon)
+    db, brg_cb = flat_dist_brg(cam_lat, cam_lon, B[0], B[1])
+    ok_a = (da < 250.0) or (adiff(brg_ac, vbrg) <= 45.0)
+    ok_b = (db < 250.0) or (adiff(brg_cb, vbrg) <= 45.0)
+    if not (ok_a and ok_b):
+        return None
+    return ax if adiff(vbrg, ax) <= adiff(vbrg, (ax + 180.0) % 360.0) else (ax + 180.0) % 360.0
+
+def enrich_records_v4(records, grid, adj, gaz=None, label='v4'):
     """Compute v4 travelBearing, dirConf, and 1m-resolution approach corridors with layer/bridge/tunnel."""
     t0 = time.time()
     stats = collections.Counter()
@@ -829,10 +962,16 @@ def enrich_records_v4(records, grid, adj):
         dir_conf = CAM_DIR_NONE
         is_section = rec["ctype"] in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END)
 
-        if rec["dir_flag"] == 3:
+        if rec["dir_flag"] == 3 or (gaz is not None and rec.get("v5_merged_opp")):
             stats["dir3_unknown"] += 1
         else:
-            if ow != 0 and d <= 20.0:
+            if gaz is not None:
+                ab_brg = resolve_itlpc_ultra_ab(gaz, rec.get("itlpc", ""), lat, lon, wb)
+                if ab_brg is not None:
+                    travel_brg = ab_brg
+                    dir_conf = CAM_DIR_HIGH
+                    stats["high_itlpc_ab"] += 1
+            if dir_conf == CAM_DIR_NONE and ow != 0 and d <= 20.0:
                 ow_brg = wb if ow == 1 else (wb + 180.0) % 360.0
                 opp = any(
                     c[1][10] != 0
@@ -915,9 +1054,9 @@ def enrich_records_v4(records, grid, adj):
         tier = "high" if prio[0] == 0 else ("low" if prio[0] == 1 else "bidir")
         poly_kept[tier] += 1
 
-    print(f"[v4] enriched {num_recs} cams in {time.time()-t0:.1f}s")
-    print(f"[v4] dir stats: {dict(stats)}")
-    print(f"[v4] poly stats: {dict(poly_kept)} | used={used_poly_bytes}/{poly_budget} B")
+    print(f"[{label}] enriched {num_recs} cams in {time.time()-t0:.1f}s")
+    print(f"[{label}] dir stats: {dict(stats)}")
+    print(f"[{label}] poly stats: {dict(poly_kept)} | used={used_poly_bytes}/{poly_budget} B")
     return stats, poly_kept
 
 def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_date=None, osm_pbf=None):
@@ -937,7 +1076,7 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
     }
     type_counts = {}
     ref_dates = []
-    seen = set()
+    seen = {}
     cells = [[] for _ in range(GRID_ROWS * GRID_COLS)]
 
     for r in rows:
@@ -955,23 +1094,32 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
         scale = 2500 if ctype in (CAM_TYPE_SECTION_START, CAM_TYPE_SECTION_END) else 6500
         dk = (int(round(lat * scale)), int(round(lon * scale)), spd, ctype)
         if dk in seen:
+            prev = seen[dk]
+            # If a dropped duplicate at the same spot has the opposite direction code (1 vs 2)
+            # or a different arrow ITLPC, mark as merged bidirectional twin so v5 never makes it 1-way!
+            if (prev["dir_flag"] in (1, 2) and dir_flag in (1, 2) and prev["dir_flag"] != dir_flag) or (
+                "→" in itlpc.replace("->", "→") and "→" in prev["itlpc"].replace("->", "→") and itlpc != prev["itlpc"]
+            ):
+                prev["v5_merged_opp"] = True
             stats["dropped_dup"] += 1
             continue
-        seen.add(dk)
 
         lat_e6 = int(round(lat * 1_000_000))
         lon_e6 = int(round(lon * 1_000_000))
         gr = max(0, min(GRID_ROWS - 1, int((lat - GRID_LAT_MIN) / GRID_LAT_STEP)))
         gc = max(0, min(GRID_COLS - 1, int((lon - GRID_LON_MIN) / GRID_LON_STEP)))
         cell_idx = gr * GRID_COLS + gc
-        cells[cell_idx].append({
+        rec_obj = {
             "lat": lat, "lon": lon,
             "lat_e6": lat_e6, "lon_e6": lon_e6,
             "spd": spd, "ctype": ctype, "dir_flag": dir_flag, "flags": flags,
             "sctn_len_m": sctn_len_m, "road_nm": road_nm, "road_no": road_no,
             "itlpc": itlpc, "sido": sido, "road_knd": road_knd,
             "partner_idx": 0xFFFF,
-        })
+            "v5_merged_opp": False,
+        }
+        seen[dk] = rec_obj
+        cells[cell_idx].append(rec_obj)
 
         stats["kept"] += 1
         type_counts[ctype] = type_counts.get(ctype, 0) + 1
@@ -1208,6 +1356,66 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
         print(f"[build-v4] blob={len(blob_v4)} B ({len(blob_v4)/1024:.1f} KB / {PARTITION_SIZE_BYTES/1024:.0f} KB), "
               f"polyIdx={len(poly_index_v4)}B, polyData={len(poly_data_v4)}B, crc=0x{crc_v4:08X}")
 
+        # ---- Write v5 DB (cameras_db_v5.bin): v4 + ITLPC ultra_AB direction recovery ----
+        gaz_v5 = build_offline_gazetteer(osm_pbf, records)
+        enrich_records_v4(records, grid_v4, adj_v4, gaz=gaz_v5, label="v5")
+
+        packed_v5 = bytearray()
+        block_base_v5 = [0] * num_blocks
+        rel_off_v5 = [0xFFFF] * num_recs
+        poly_data_v5 = bytearray()
+
+        for b in range(num_blocks):
+            block_base_v5[b] = len(poly_data_v5)
+            start_i = b * 256
+            end_i = min(num_recs, start_i + 256)
+            for idx in range(start_i, end_i):
+                rec = records[idx]
+                pbytes = rec["v4_poly_bytes"]
+                npts = rec["v4_poly_pts"]
+                if npts > 0 and pbytes:
+                    ro = len(poly_data_v5) - block_base_v5[b]
+                    assert ro < 0xFFFF, f"Block {b} v5 poly overflow: {ro}"
+                    rel_off_v5[idx] = ro
+                    poly_data_v5 += pbytes
+                v5_flags = (
+                    (rec["flags"] & CAM_FLAG_SCHOOL_ZONE)
+                    | ((rec["v4_dir_conf"] & 0x03) << 1)
+                    | (CAM_FLAG_POLY_BIDIR if rec["v4_poly_bidir"] else 0)
+                    | ((npts & 0x0F) << 4)
+                )
+                packed_v5 += struct.pack(
+                    "<iiBBBBHH",
+                    rec["lat_e6"], rec["lon_e6"],
+                    rec["spd"], rec["ctype"], rec["v4_travel_brg_u8"], v5_flags,
+                    rec["partner_idx"], rec["sctn_len_m"],
+                )
+
+        poly_index_v5 = struct.pack(f"<{num_blocks}I", *block_base_v5) + struct.pack(f"<{num_recs}H", *rel_off_v5)
+        header_size_v5 = 48
+        grid_off_v5 = header_size_v5
+        recs_off_v5 = grid_off_v5 + len(grid_bytes)
+        poly_idx_off_v5 = recs_off_v5 + len(packed_v5)
+        poly_dat_off_v5 = poly_idx_off_v5 + len(poly_index_v5)
+        payload_v5 = grid_bytes + bytes(packed_v5) + poly_index_v5 + bytes(poly_data_v5)
+        total_v5 = header_size_v5 + len(payload_v5)
+        assert total_v5 <= PARTITION_SIZE_BYTES, f"v5 DB too large: {total_v5} > {PARTITION_SIZE_BYTES}"
+        crc_v5 = zlib.crc32(payload_v5) & 0xFFFFFFFF
+
+        header_v5 = struct.pack(
+            "<4sHHIIHHIIIIIII",
+            b"TCAM", 5, header_size_v5, DATASET_DATE, stats["kept"],
+            GRID_ROWS, GRID_COLS, grid_off_v5, recs_off_v5, crc_v5,
+            poly_idx_off_v5, poly_dat_off_v5, total_v5, 1,
+        )
+        assert len(header_v5) == 48
+        blob_v5 = header_v5 + payload_v5
+        bin_v5_path = os.path.join(out_dir, "cameras_db_v5.bin")
+        with open(bin_v5_path, "wb") as f:
+            f.write(blob_v5)
+        print(f"[build-v5] blob={len(blob_v5)} B ({len(blob_v5)/1024:.1f} KB / {PARTITION_SIZE_BYTES/1024:.0f} KB), "
+              f"polyIdx={len(poly_index_v5)}B, polyData={len(poly_data_v5)}B, crc=0x{crc_v5:08X}")
+
     if manifest_path and os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as mf:
             mdata = json.load(mf)
@@ -1240,6 +1448,17 @@ def build_db(raw_path, out_dir, write_header=True, manifest_path=None, dataset_d
                 mdata["camdb_v4_size"] = len(blob_v4)
                 mdata["camdb_v4_crc"] = new_crc_v4
                 mdata["camdb_v4_url"] = "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v4.bin"
+                changed = True
+        if blob_v5 is not None:
+            new_crc_v5 = f"0x{crc_v5:08X}"
+            if (new_crc_v5 != mdata.get("camdb_v5_crc", "")
+                    or int(mdata.get("camdb_v5_date", 0)) < DATASET_DATE
+                    or "camdb_v5_url" not in mdata):
+                mdata["camdb_v5_date"] = DATASET_DATE
+                mdata["camdb_v5_count"] = stats["kept"]
+                mdata["camdb_v5_size"] = len(blob_v5)
+                mdata["camdb_v5_crc"] = new_crc_v5
+                mdata["camdb_v5_url"] = "https://raw.githubusercontent.com/BlackHun1986/tesla-display-updates/main/cameras_db_v5.bin"
                 changed = True
         if changed:
             with open(manifest_path, "w", encoding="utf-8") as mf:
